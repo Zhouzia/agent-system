@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#152321">
+  <title>Agent 调度台</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a href="#overview" class="brand"><span class="brand-mark" aria-hidden="true">⌘</span><span>Agent 调度台</span></a>
+      <div class="workspace-label">工作区</div>
+      <nav>
+        <a href="#overview" data-page="overview"><span class="nav-icon" aria-hidden="true">▦</span>额度总览</a>
+        <a href="#agents" data-page="agents"><span class="nav-icon" aria-hidden="true">◎</span>Agent 账户</a>
+        <a href="#discovery" data-page="discovery"><span class="nav-icon" aria-hidden="true">⌕</span>本机 AI 发现</a>
+        <a href="#tasks" data-page="tasks"><span class="nav-icon" aria-hidden="true">≡</span>任务队列</a>
+      </nav>
+      <div class="sidebar-foot"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">连接调度服务</span></div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <div id="content" class="content"><div class="initial">正在读取调度数据…</div></div>
+    </main>
+  </div>
+  <dialog id="panel" aria-labelledby="panel-title"><div id="panel-content"></div></dialog>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

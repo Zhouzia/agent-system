@@ -1,0 +1,8 @@
+.agent-hub/
+__pycache__/
+.codex/config.toml
+.env
+.env.*
+*.sqlite3
+*.sqlite3-*
+*.log
