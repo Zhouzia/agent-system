@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
 
+import orchestration
+from kimi_mailbox_worker import final_text, run_task
+from kimi_native import NativeRuntime
 from connectors import ConnectorError, RateLimited
 from scheduler import Scheduler, Store
 
@@ -26,6 +30,116 @@ class SchedulerTests(unittest.TestCase):
 
     def submit(self, prompt='实现排序', **fields):
         return self.store.submit({'tasks': [{'title': '子任务', 'prompt': prompt, **fields}]})
+
+    def test_kimi_network_messages_use_kind_and_log_messages_use_type(self):
+        messages = [
+            {'role': 'user', 'parts': [{'kind': 'text', 'text': '任务'}]},
+            {'role': 'assistant', 'parts': [{'kind': 'reasoning', 'text': '内部状态'}, {'kind': 'text', 'text': 'JSON 回复'}]},
+            {'role': 'assistant', 'parts': [{'type': 'text', 'text': '日志回复'}]},
+            {'role': 'assistant', 'content': '文本回复'},
+        ]
+        self.assertEqual(final_text(messages), 'JSON 回复\n\n日志回复\n\n文本回复')
+
+    def test_kimi_native_requires_live_port_and_dispatches_without_mailbox(self):
+        with patch('scheduler.connection_state', return_value={'online': False, 'error': '等待本机 JSON-RPC'}):
+            agent = self.add_agent('Kimi 网络', [window('任务额度', 2, 2)], kind='kimi_local')
+            group = self.submit(agent_id=agent['id'])
+            self.assertIsNone(self.store.claim())
+            self.assertEqual(self.store.group(group['id'])['jobs'][0]['error'], '等待本机 JSON-RPC')
+        with patch('scheduler.connection_state', return_value={'online': True}), patch('scheduler.worker_online', side_effect=AssertionError('Mailbox must not be used')):
+            claim = self.store.claim()
+            self.assertEqual(claim[0]['id'], agent['id'])
+            self.store.settle(claim[1], 'succeeded', result='KIMI_JSON_OK')
+        self.assertEqual(self.store.group(group['id'])['jobs'][0]['result'], 'KIMI_JSON_OK')
+
+    def test_kimi_native_receives_reply_via_rpc_without_wire_log(self):
+        responses = {
+            'conversations.create': {'conversation': {'conversationKey': 'test:conversation:key'}},
+            'conversations.send': {'accepted': True, 'turnId': 'control-turn'},
+            'conversations.getBusy': {'busy': False},
+            'conversations.getMessages': {'messages': [
+                {'role': 'assistant', 'turnId': 'kernel-turn', 'status': 'complete',
+                 'parts': [{'kind': 'text', 'text': '网络回收成功'}]},
+            ]},
+        }
+        with patch('kimi_mailbox_worker.desktop_request', return_value=lambda method, params=None: responses[method]), patch(
+            'kimi_mailbox_worker.discover_session_paths', return_value=[],
+        ), patch('kimi_mailbox_worker.completed_wire', side_effect=AssertionError('Reply must use RPC')):
+            result = run_task(self.store.path.parent, {'delivery_id': 'test', 'prompt': '验证'}, network_results=True)
+        self.assertEqual(result['result'], '网络回收成功')
+        self.assertEqual(result['usage']['result_transport'], 'WebSocket JSON-RPC')
+        self.assertIsNone(result['usage']['total_tokens'])
+
+    def test_kimi_native_missing_websocket_does_not_launch_runtime(self):
+        runtime = NativeRuntime()
+        with patch.dict(sys.modules, {'websocket': None}), patch('kimi_native.runtime_executable') as executable:
+            self.assertFalse(runtime.ensure_started())
+        executable.assert_not_called()
+        self.assertIn('websocket-client', runtime.error)
+
+    def test_kimi_native_keeps_reply_when_usage_log_cannot_be_read(self):
+        wire = self.store.path.parent / 'wire.jsonl'
+        wire.write_text('{"type":"turn.prompt","prompt":"agent-hub-test"}\n', encoding='utf-8')
+        responses = {
+            'conversations.create': {'conversation': {'conversationKey': 'test:conversation:key'}},
+            'conversations.send': {'accepted': True, 'turnId': 'test-turn'},
+            'conversations.getBusy': {'busy': False},
+            'conversations.getMessages': {'messages': [
+                {'role': 'assistant', 'status': 'complete', 'parts': [{'kind': 'text', 'text': '完整回复'}]},
+            ]},
+        }
+        with patch('kimi_mailbox_worker.desktop_request', return_value=lambda method, params=None: responses[method]), patch(
+            'kimi_mailbox_worker.discover_session_paths', side_effect=[[], [wire]],
+        ), patch('kimi_mailbox_worker.read_session_usage', side_effect=OSError):
+            result = run_task(self.store.path.parent, {'delivery_id': 'test', 'prompt': '验证'}, network_results=True)
+        self.assertEqual(result['result'], '完整回复')
+        self.assertIsNone(result['usage']['total_tokens'])
+        self.assertIn('暂不可读', result['usage']['error'])
+
+    def test_orchestration_routes_by_policy_and_returns_work_to_same_lead(self):
+        lead = self.add_agent('主模型', [window('次数', 4, 4)], kind='webhook', endpoint='http://127.0.0.1:8888/')
+        next_lead = self.add_agent('下一轮主模型', [window('次数', 4, 4)], kind='webhook', endpoint='http://127.0.0.1:8889/')
+        first = self.add_agent('先用账户', [window('次数', 1, 1)], capability_mode='manual', capabilities=['research'])
+        specialist = self.add_agent('代码账户', [window('次数', 3, 3)], capability_mode='manual', capabilities=['code'])
+        self.add_agent('未选择账户', [window('次数', 5, 5)], capability_mode='manual', capabilities=['code'])
+        for strategy, order in [('priority', [first, specialist]), ('fit', [specialist, specialist])]:
+            with self.subTest(strategy=strategy):
+                run = orchestration.create(self.store, {
+                    'goal': '评估排序实现', 'lead_id': lead['id'], 'strategy': strategy,
+                    'executors': [first['id'], specialist['id']],
+                })
+                agent, job = self.store.claim()
+                self.assertEqual(agent['id'], lead['id'])
+                self.store.settle(job, 'succeeded', result='{"tasks":['
+                    '{"title":"方案","type":"code","prompt":"设计排序"},'
+                    '{"title":"复核","type":"code","prompt":"复核边界"}]}')
+                for index, expected in enumerate(order):
+                    agent, job = self.store.claim()
+                    self.assertEqual(agent['id'], expected['id'])
+                    if index == 0:
+                        self.store.settle(job, 'uncertain', error='连接中断')
+                        self.store.job_action(job['id'], 'finish', {'result': '回收方案'})
+                    else:
+                        self.store.settle(job, 'succeeded', result='边界结论')
+                agent, job = self.store.claim()
+                self.assertEqual(agent['id'], lead['id'])
+                self.assertIn('回收方案', job['prompt'])
+                self.assertIn('边界结论', job['prompt'])
+                self.store.settle(job, 'succeeded', result='最终报告')
+                self.assertIsNone(self.store.claim())
+                detail = orchestration.detail(self.store, run['id'])
+                self.assertEqual(detail['stage'], 'completed')
+                self.assertEqual(detail['groups']['summarizing']['jobs'][0]['result'], '最终报告')
+                followup = orchestration.create(self.store, {
+                    'goal': '解释刚才的结论', 'lead_id': next_lead['id'], 'strategy': strategy,
+                    'executors': [specialist['id']], 'parent_id': run['id'],
+                })
+                self.assertEqual(followup['parent_id'], run['id'])
+                self.assertEqual(followup['groups']['planning']['jobs'][0]['requested_agent_id'], next_lead['id'])
+                self.assertIn('最终报告', followup['groups']['planning']['jobs'][0]['prompt'])
+                # Keep this follow-up out of subsequent routing assertions.
+                self.store.job_action(followup['groups']['planning']['jobs'][0]['id'], 'cancel', {})
+                self.store.claim()
 
     def test_both_windows_must_have_capacity(self):
         self.add_agent('额度用完', [window('5 小时', 0), window('月度', 100, 100)])

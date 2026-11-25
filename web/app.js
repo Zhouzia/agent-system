@@ -2,6 +2,7 @@ const content = document.querySelector('#content');
 const panel = document.querySelector('#panel');
 const panelContent = document.querySelector('#panel-content');
 const notice = document.querySelector('#notice');
+const settingsMenu = document.querySelector('#settings-menu');
 
 const taskTypes = {
   code: '编程', review: '代码审查', research: '调研', writing: '写作',
@@ -11,6 +12,7 @@ const taskTypes = {
 const kinds = {
   codex: 'Codex CLI', claude: 'Claude Code', agy: 'Antigravity CLI',
   deepseek: 'DeepSeek API', chat: 'OpenAI 兼容 API', webhook: 'Webhook', manual: '手动执行', mock: '演示 Agent', kimi_mailbox: 'Kimi Work 共享文件夹',
+  kimi_local: 'Kimi Work 本机 JSON-RPC',
 };
 
 const statuses = {
@@ -20,6 +22,7 @@ const statuses = {
 };
 
 const pages = {
+  chat: ['聊天', '向主 Agent 发送目标，查看回复并继续追问。'],
   overview: ['额度总览', '查看各账户的剩余额度和任务执行状态。'],
   agents: ['Agent 账户', '管理执行接口、任务类型和每个账户的额度窗口。'],
   discovery: ['本机 AI 发现', '扫描本机 AI 软件，并向已接入共享目录的软件查询模型、用量和额度。'],
@@ -98,13 +101,20 @@ function loadState() {
   }).finally(() => {
     stateRequest = undefined;
     if (changed) render();
+    if (activePage() === 'chat') refreshChat();
   });
   return stateRequest;
+}
+
+function activePage() {
+  const page = location.hash.slice(1);
+  return Object.hasOwn(pages, page) ? page : 'chat';
 }
 
 function renderHeader(page) {
   const [title, description] = pages[page];
   const actions = {
+    chat: '',
     overview: `${action('添加 Agent', 'new-agent')}${action('<span class="plus" aria-hidden="true">+</span> 新建任务', 'new-group', 'primary')}`,
     agents: action('<span class="plus" aria-hidden="true">+</span> 添加 Agent', 'new-agent', 'primary'),
     discovery: scanning
@@ -168,14 +178,16 @@ function agentCard(agent) {
   const info = [agent.provider, kinds[agent.kind], agent.model || (isDeepseek ? 'deepseek-flash' : '')].filter(Boolean).join(' · ');
   const capabilities = (agent.capabilities || []).map((type) => `<span class="chip">${escape(taskTypes[type] || type)}</span>`).join('');
   const windows = (agent.windows || []).map(quotaWindow).join('');
-  const refresh = isDeepseek ? agent.has_api_key : agent.quota_url || agent.kind === 'codex';
+  const refresh = isDeepseek ? agent.has_api_key : agent.quota_url || ['codex', 'kimi_local'].includes(agent.kind);
+  const connection = agent.connection;
   return `<article class="agent-card">
     <div class="agent-head"><span class="agent-symbol" aria-hidden="true">${escape(Array.from(agent.provider || agent.name || '?')[0].toUpperCase())}</span><div class="agent-heading"><h3>${escape(agent.name)}</h3><p>${escape(info)}</p></div><span class="pill ${agent.enabled ? 'good' : ''}">${agent.enabled ? '已启用' : '已停用'}</span></div>
     ${capabilities ? `<div class="chip-list" aria-label="擅长的任务类型">${capabilities}</div>` : ''}
     ${isDeepseek ? deepseekBalance(agent) : ''}
+    ${connection ? `<div class="tiny ${connection.online ? '' : 'error'}">${escape(connection.online ? '本机 JSON-RPC 已连接' : connection.error || '本机连接离线')}</div>` : ''}
     ${windows || !isDeepseek ? `<div class="quota-list">${windows || '<span class="tiny">额度未知</span>'}</div>` : ''}
     ${agent.quota_error ? `<div class="error tiny">${escape(agent.quota_error)}</div>` : ''}
-    <div class="card-foot"><span>${!isDeepseek && agent.quota_updated_at ? `更新于 ${date(agent.quota_updated_at)}` : agent.capability_mode === 'auto' ? '自动匹配任务类型' : '手动配置任务类型'}</span><div class="actions">${refresh ? action(isDeepseek ? '刷新余额' : '刷新额度', 'refresh-agent', 'small', agent.id) : ''}${action('编辑', 'edit-agent', 'small', agent.id)}</div></div>
+    <div class="card-foot"><span>${!isDeepseek && agent.quota_updated_at ? `更新于 ${date(agent.quota_updated_at)}` : agent.capability_mode === 'auto' ? '自动匹配任务类型' : '手动配置任务类型'}</span><div class="actions">${refresh ? action(isDeepseek ? '刷新余额' : agent.kind === 'kimi_local' ? '检测连接' : '刷新额度', 'refresh-agent', 'small', agent.id) : ''}${action('编辑', 'edit-agent', 'small', agent.id)}</div></div>
   </article>`;
 }
 
@@ -247,9 +259,15 @@ async function scanApps() {
 }
 
 function render() {
+  if (chatComposing || draggedAgent) return;
   const focused = content.contains(document.activeElement) ? document.activeElement : null;
-  const currentPage = location.hash.slice(1);
-  const page = Object.hasOwn(pages, currentPage) ? currentPage : 'overview';
+  const typingChat = focused?.id === 'chat-message';
+  const selection = typingChat ? [focused.selectionStart, focused.selectionEnd] : null;
+  const messagePane = content.querySelector('.chat-messages');
+  const scroll = messagePane ? {top: messagePane.scrollTop, bottom: messagePane.scrollHeight - messagePane.scrollTop - messagePane.clientHeight < 60} : null;
+  const page = activePage();
+  renderSidebarHistory(page);
+  if (page === 'chat') ensureChatAgents();
   document.querySelectorAll('[data-page]').forEach((link) => {
     if (link.dataset.page === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -259,6 +277,7 @@ function render() {
   const banner = connectionError ? `<div class="banner" role="alert">无法读取最新调度数据。${escape(connectionError)} ${action('重连', 'reload', 'small')}</div>` : '';
   const jobs = [...model.jobs].sort((first, second) => (second.updated_at || second.created_at) - (first.updated_at || first.created_at));
   const sections = {
+    chat: chatWorkspace,
     overview: () => `${stats()}<section class="section"><div class="section-head"><h2>账户额度</h2><a class="button quiet small" href="#agents">管理账户 →</a></div>${agentCards()}</section><section class="section"><div class="section-head"><h2>最近任务</h2><a class="button quiet small" href="#tasks">全部任务 →</a></div>${taskTable(jobs.slice(0, 8))}</section>`,
     agents: agentCards,
     discovery: discoveryTable,
@@ -269,6 +288,14 @@ function render() {
     },
   };
   content.innerHTML = `${renderHeader(page)}${banner}${sections[page]()}`;
+  const newPane = content.querySelector('.chat-messages');
+  if (newPane) newPane.scrollTop = scroll && !scroll.bottom ? scroll.top : newPane.scrollHeight;
+  if (typingChat) {
+    const input = content.querySelector('#chat-message');
+    input?.focus({ preventScroll: true });
+    input?.setSelectionRange(...selection);
+    return;
+  }
   if (focused) {
     const next = [...content.querySelectorAll('button[data-action], a[href]')].find((element) => focused.matches('a')
       ? element.matches('a') && element.getAttribute('href') === focused.getAttribute('href')
@@ -306,6 +333,219 @@ function showPanel(markup) {
   panel.scrollTop = 0;
   if (!panel.open) panel.showModal();
   (panel.querySelector('input:not([type="hidden"]), textarea') || panel.querySelector('[data-action="close"]'))?.focus();
+}
+
+const orchestrationStages = {
+  planning: '拆分任务', executing: '执行子任务', summarizing: '汇总结果',
+  completed: '已完成', failed: '失败',
+};
+
+let chatRunId = null;
+let chatDraft = '';
+let chatSending = false;
+let chatFetching = false;
+let chatComposing = false;
+let chatError = '';
+const chatDetails = new Map();
+
+function chatChain() {
+  const chain = [];
+  const seen = new Set();
+  let id = chatRunId;
+  while (id && chatDetails.has(id) && !seen.has(id)) {
+    seen.add(id);
+    const run = chatDetails.get(id);
+    chain.unshift(run);
+    id = run.parent_id;
+  }
+  return chain;
+}
+
+function chatWorkspace() {
+  const chain = chatChain();
+  const run = chatDetails.get(chatRunId);
+  const leadId = orchestrationOrder[0];
+  const lead = model.agents.find((agent) => agent.id === leadId);
+  const busy = chatSending || Boolean(chatRunId && (!run || !['completed', 'failed'].includes(run.stage)));
+  const failed = run?.stage === 'failed';
+  const messages = chain.map((item) => {
+    const summary = item.groups.summarizing?.jobs[0];
+    const jobs = Object.values(item.groups).flatMap((group) => group.jobs);
+    const status = jobs.filter((job) => job.error).map((job) => job.error).join(' · ');
+    return `<article class="chat-message chat-user"><span>你</span><div>${escape(item.goal)}</div></article>
+      <article class="chat-message chat-agent"><span>${escape(model.agents.find((agent) => agent.id === item.lead_id)?.name || '主 Agent')}</span>
+      <div>${summary?.result ? escape(summary.result) : escape(item.error || status || orchestrationStages[item.stage])}</div>
+      <footer>${escape(orchestrationStages[item.stage])} · ${action('查看子任务', 'orchestration-detail', 'small', item.id)}</footer></article>`;
+  }).join('');
+  return `<div class="chat-layout">
+    <section class="chat-main" aria-label="与主 Agent 对话">
+      ${agentRoutingBar(busy)}
+      <div class="chat-messages" aria-label="消息记录">${messages || '<div class="chat-welcome">把目标交给主 Agent，它会拆分任务并调度执行账户。</div>'}</div>
+      <form data-form="chat" class="chat-composer">
+        <label for="chat-message" class="tiny">${run?.stage === 'completed' ? '继续向主 Agent 追问' : '发送任务目标'}</label>
+        <textarea id="chat-message" name="message" rows="3" maxlength="12000" required placeholder="输入你的任务或问题…">${escape(chatDraft)}</textarea>
+        <div class="form-error error" role="alert"${chatError ? '' : ' hidden'}>${escape(chatError)}</div>
+        <div class="chat-send-row"><span class="tiny">${busy ? '主 Agent 正在协调本轮任务…' : failed ? '本轮失败，可新建对话或查看子任务处理状态。' : lead ? '主 Agent 将思考、调度并汇总结果。' : '先配置主 Agent 和执行账户。'}</span>
+        <button type="submit" class="button primary"${busy || failed ? ' disabled' : ''}>${chatSending ? '发送中…' : '发送'}</button></div>
+      </form></section></div>`;
+}
+
+let sidebarHistorySnapshot = '';
+
+function renderSidebarHistory(page) {
+  const root = document.querySelector('#sidebar-history');
+  const markup = (model.orchestrations || []).map((item) => {
+    const selected = page === 'chat' && item.id === chatRunId;
+    return `<button type="button" class="chat-history-item${selected ? ' selected' : ''}" data-action="chat-select" data-id="${escape(item.id)}" aria-pressed="${selected}" title="${escape(item.goal)}">${escape(item.goal)}<small>${escape(orchestrationStages[item.stage])}</small></button>`;
+  }).join('') || '<p class="tiny">发送第一条消息开始。</p>';
+  if (markup === sidebarHistorySnapshot) return;
+  sidebarHistorySnapshot = markup;
+  const focusedId = root.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  const scroll = root.scrollTop;
+  root.innerHTML = markup;
+  root.scrollTop = scroll;
+  if (focusedId) root.querySelector(`[data-id="${focusedId}"]`)?.focus({preventScroll: true});
+}
+
+let chatStrategy = 'priority';
+let orchestrationOrder = [];
+let routingInitialized = false;
+let draggedAgent = null;
+
+function ensureChatAgents() {
+  const agents = model.agents.filter((agent) => agent.enabled && agent.kind !== 'mock');
+  if (routingInitialized) {
+    orchestrationOrder = orchestrationOrder.filter((id) => agents.some((agent) => agent.id === id));
+    return;
+  }
+  if (!agents.length) return;
+  const last = model.orchestrations?.[0];
+  let preference;
+  try { preference = JSON.parse(localStorage.getItem('agent-system.chat-routing')); } catch {}
+  const previous = Array.isArray(preference?.order) ? preference.order
+    : last ? [last.lead_id, ...last.policy.executors] : agents.map((agent) => agent.id);
+  orchestrationOrder = [...new Set(previous)].filter((id) => agents.some((agent) => agent.id === id));
+  chatStrategy = (preference?.strategy || last?.policy.strategy) === 'fit' ? 'fit' : 'priority';
+  routingInitialized = true;
+}
+
+function saveRouting() {
+  try {
+    localStorage.setItem('agent-system.chat-routing', JSON.stringify({order: orchestrationOrder, strategy: chatStrategy}));
+  } catch {}
+}
+
+function agentRoutingBar(busy) {
+  const agents = model.agents.filter((agent) => agent.enabled && agent.kind !== 'mock');
+  const selected = orchestrationOrder.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean);
+  const available = agents.filter((agent) => !orchestrationOrder.includes(agent.id));
+  const marks = {codex: 'C', kimi_mailbox: 'K', kimi_local: 'K', deepseek: 'DS', claude: 'A', agy: 'G'};
+  const cards = selected.map((agent, index) => `<li class="agent-node${index === 0 ? ' agent-node-lead' : ''}" data-agent-id="${escape(agent.id)}" data-kind="${escape(agent.kind)}" draggable="${!chatSending}" tabindex="0" aria-label="${escape(agent.name)}，${index === 0 ? '主 Agent' : `执行顺序 ${index}`}，左右方向键调整顺序">
+    <span class="agent-icon" aria-hidden="true">${escape(marks[agent.kind] || (agent.provider || agent.name).slice(0, 2).toUpperCase())}</span>
+    <strong title="${escape(agent.name)}">${escape(agent.name)}</strong>
+    <small>${index === 0 ? '主 Agent' : `执行 ${index}`}</small>
+    ${agent.connection ? `<small class="${agent.connection.online ? '' : 'error'}" title="${escape(agent.connection.error || 'WebSocket JSON-RPC')}">${agent.connection.online ? '已连接' : '连接离线'}</small>` : ''}
+    <div class="agent-node-tools">
+      ${index > 0 ? `<button type="button" data-action="agent-left" data-id="${escape(agent.id)}" aria-label="向前移动 ${escape(agent.name)}" title="向前移动">‹</button>` : ''}
+      ${index < selected.length - 1 ? `<button type="button" data-action="agent-right" data-id="${escape(agent.id)}" aria-label="向后移动 ${escape(agent.name)}" title="向后移动">›</button>` : ''}
+      <button type="button" data-action="agent-remove" data-id="${escape(agent.id)}" aria-label="移除 ${escape(agent.name)}" title="移除">×</button>
+    </div></li>`).join('');
+  return `<header class="agent-routing-bar" aria-label="Agent 调用顺序">
+    <div class="agent-routing-heading"><span>Agent 调用顺序</span><label class="agent-strategy"><span class="sr-only">调度策略</span>
+      <select id="routing-strategy" aria-label="调度策略"${chatSending ? ' disabled' : ''}>${options([['priority', '按顺序消耗额度'], ['fit', '任务适配优先']], chatStrategy)}</select></label></div>
+    <div class="agent-routing-row"><ol class="agent-strip" aria-label="拖动 Agent 调整调用顺序">${cards || '<li class="agent-strip-empty">添加已有 Agent 开始调度</li>'}</ol>
+      <details class="agent-add-menu"><summary aria-label="添加 Agent" title="添加 Agent">+</summary><div>
+        ${available.map((agent) => action(escape(agent.name), 'agent-add', 'small', agent.id)).join('') || '<p class="tiny">已添加所有启用账户</p>'}
+        <a class="button small" href="#agents">管理账户</a></div></details></div>
+    <p class="tiny agent-routing-hint">${busy ? '本轮正在执行，顺序调整用于下一条消息。' : '拖动图标调整顺序，第一位负责思考与调度。'}</p>
+  </header>`;
+}
+
+function updateRouting(order) {
+  if (chatSending) return;
+  const lead = model.agents.find((agent) => agent.id === order[0]);
+  if (lead?.kind === 'manual') {
+    notify('人工执行账户可放在第二位及以后，请选择自动执行账户作为主 Agent。', true);
+    return;
+  }
+  orchestrationOrder = order;
+  saveRouting();
+  render();
+}
+
+function moveAgent(id, offset) {
+  const index = orchestrationOrder.indexOf(id);
+  const next = index + offset;
+  if (index < 0 || next < 0 || next >= orchestrationOrder.length) return;
+  const order = [...orchestrationOrder];
+  [order[index], order[next]] = [order[next], order[index]];
+  updateRouting(order);
+  content.querySelector(`[data-agent-id="${id}"]`)?.focus({preventScroll: true});
+}
+
+async function refreshChat() {
+  if (!chatRunId || chatFetching) return;
+  chatFetching = true;
+  const selected = chatRunId;
+  try {
+    let id = selected;
+    const seen = new Set();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const cached = chatDetails.get(id);
+      const run = id !== selected && cached ? cached : await api(`/api/orchestrations/${encodeURIComponent(id)}`);
+      chatDetails.set(id, run);
+      id = run.parent_id;
+    }
+    if (chatRunId === selected && activePage() === 'chat') render();
+  } catch (error) {
+    if (chatRunId === selected) { chatError = error.message; render(); }
+  } finally { chatFetching = false; }
+}
+
+async function sendChat(form) {
+  if (chatSending) return;
+  ensureChatAgents();
+  const previous = chatDetails.get(chatRunId);
+  const order = [...orchestrationOrder];
+  if (order.length < 2) throw new Error('请先配置主 Agent 和至少一个执行账户');
+  if (chatRunId && previous?.stage !== 'completed') throw new Error('请等待当前任务完成后继续对话');
+  const goal = form.elements.message.value.trim();
+  if (!goal) throw new Error('请输入消息');
+  chatDraft = goal;
+  chatError = '';
+  chatSending = true;
+  render();
+  try {
+    const run = await api('/api/orchestrations', {
+      goal, lead_id: order[0], executors: order.slice(1),
+      strategy: chatStrategy, parent_id: chatRunId,
+    });
+    chatRunId = run.id;
+    chatDetails.set(run.id, run);
+    chatDraft = '';
+    await loadState();
+  } finally {
+    chatSending = false;
+    render();
+  }
+}
+
+async function showOrchestration(id) {
+  const run = await api(`/api/orchestrations/${encodeURIComponent(id)}`);
+  const names = new Map(model.agents.map((agent) => [agent.id, agent.name]));
+  const cards = Object.entries(run.groups).map(([stage, group]) => `<section class="detail-block">
+    <h3>${escape(orchestrationStages[stage])}</h3>
+    ${group.jobs.map((job) => `<div class="window-fields">
+      <strong>${escape(job.title)}</strong> ${statusPill(job.status)}
+      <p class="tiny">${escape(job.agent_name || names.get(job.requested_agent_id) || '等待派发')}${job.usage?.total_tokens != null ? ` · ${numberFormat.format(job.usage.total_tokens)} tokens` : ''}</p>
+      ${detailBlock('状态详情', job.error)}
+      ${detailBlock(stage === 'summarizing' ? '最终答复' : '结果', job.result)}
+    </div>`).join('')}</section>`).join('');
+  showPanel(`${panelHead('编排详情')}<p>${escape(orchestrationStages[run.stage])} · ${escape(names.get(run.lead_id) || run.lead_id)}</p>
+    ${detailBlock('目标', run.goal)}${detailBlock('处理状态', run.error)}
+    ${cards}
+    <div class="panel-foot">${action('在聊天中打开', 'chat-select', '', id)}${action('刷新进度', 'orchestration-detail', '', id)}<a class="button" href="#tasks" data-action="close">打开任务队列</a></div>`);
 }
 
 function windowFields(window = {}) {
@@ -371,7 +611,7 @@ function updateKind(form) {
   const needsEndpoint = ['chat', 'webhook'].includes(kind);
   form.elements.model.required = kind === 'chat';
   form.elements.model.placeholder = isDeepseek ? '默认 deepseek-flash' : kind === 'chat' ? '填写接口提供的模型 ID' : '使用默认模型可留空';
-  form.elements.model.disabled = isMailbox || ['manual', 'mock'].includes(kind);
+  form.elements.model.disabled = isMailbox || ['manual', 'mock', 'kimi_local'].includes(kind);
   form.elements.model.closest('.field').hidden = form.elements.model.disabled;
   if (isDeepseek) form.elements.model.setAttribute('list', 'deepseek-models');
   else form.elements.model.removeAttribute('list');
@@ -381,8 +621,8 @@ function updateKind(form) {
   form.elements.endpoint.placeholder = isMailbox ? '留空使用默认共享文件夹' : kind === 'chat' ? 'https://…/v1/chat/completions' : 'https://…';
   form.elements.endpoint.closest('.field').querySelector('span').textContent = isMailbox ? '共享文件夹绝对路径（选填）' : '执行接口 URL';
   form.elements.endpoint.closest('.field').hidden = !needsEndpoint && !isMailbox;
-  form.elements.quota_url.disabled = isDeepseek || isMailbox;
-  form.elements.quota_url.closest('.field').hidden = isDeepseek || isMailbox;
+  form.elements.quota_url.disabled = isDeepseek || isMailbox || kind === 'kimi_local';
+  form.elements.quota_url.closest('.field').hidden = isDeepseek || isMailbox || kind === 'kimi_local';
   form.elements.key_env.disabled = isDeepseek || (!needsEndpoint && !form.elements.quota_url.value);
   form.elements.key_env.closest('.field').hidden = form.elements.key_env.disabled;
   form.querySelector('[data-deepseek-fields]').hidden = !isDeepseek;
@@ -518,7 +758,8 @@ async function mutate(path, body, message) {
 }
 
 async function refreshAgent(id) {
-  const label = model.agents.find((agent) => agent.id === id)?.kind === 'deepseek' ? '余额' : '额度';
+  const kind = model.agents.find((agent) => agent.id === id)?.kind;
+  const label = kind === 'deepseek' ? '余额' : kind === 'kimi_local' ? '连接' : '额度';
   const data = await api(`/api/agents/${encodeURIComponent(id)}/refresh`, {});
   if (stateRequest) await stateRequest;
   await loadState();
@@ -587,7 +828,10 @@ async function submitForm(event) {
   errorDisplay.hidden = true;
   if (button) button.disabled = true;
   try {
-    if (form.dataset.form === 'agent') {
+    if (form.dataset.form === 'chat') {
+      await sendChat(form);
+      return;
+    } else if (form.dataset.form === 'agent') {
       await mutate('/api/agents', agentPayload(form), '已保存账户');
     } else if (form.dataset.form === 'group') {
       await mutate('/api/groups', groupPayload(form), '已提交任务组');
@@ -598,6 +842,7 @@ async function submitForm(event) {
     }
     panel.close();
   } catch (error) {
+    if (form.dataset.form === 'chat') { chatError = error.message; render(); return; }
     errorDisplay.textContent = safeCredentialMessage(error.message, form.elements.api_key?.value.trim());
     errorDisplay.hidden = false;
   } finally {
@@ -606,12 +851,36 @@ async function submitForm(event) {
 }
 
 async function handleAction(event) {
-  const button = event.target.closest('button[data-action]');
+  const button = event.target.closest('[data-action]');
   if (!button) return;
   const { action: name, id } = button.dataset;
   const agent = () => model.agents.find((item) => String(item.id) === id);
   const jobPath = () => `/api/jobs/${encodeURIComponent(id)}`;
   const actions = {
+    'new-chat': () => { if (chatSending) return; chatRunId = null; chatDraft = ''; chatError = ''; location.hash = 'chat'; render(); },
+    'chat-select': async () => {
+      if (chatSending) return;
+      chatRunId = id;
+      chatError = '';
+      chatDraft = '';
+      panel.close();
+      location.hash = 'chat';
+      render();
+      await refreshChat();
+      const run = chatDetails.get(id);
+      if (chatRunId === id && run) {
+        orchestrationOrder = [run.lead_id, ...run.policy.executors];
+        chatStrategy = run.policy.strategy;
+        ensureChatAgents();
+        saveRouting();
+        render();
+      }
+    },
+    'agent-add': () => { if (!orchestrationOrder.includes(id)) updateRouting([...orchestrationOrder, id]); },
+    'agent-remove': () => updateRouting(orchestrationOrder.filter((item) => item !== id)),
+    'agent-left': () => moveAgent(id, -1),
+    'agent-right': () => moveAgent(id, 1),
+    'orchestration-detail': () => showOrchestration(id),
     'new-agent': () => openAgent(),
     'edit-agent': () => openAgent(agent()),
     'refresh-agent': () => refreshAgent(id),
@@ -676,7 +945,77 @@ panel.addEventListener('close', () => {
   if (!panel.open && keyInput) keyInput.value = '';
 });
 document.addEventListener('click', handleAction);
-panel.addEventListener('submit', submitForm);
-window.addEventListener('hashchange', render);
+document.addEventListener('submit', submitForm);
+content.addEventListener('input', (event) => { if (event.target.id === 'chat-message') chatDraft = event.target.value; });
+content.addEventListener('compositionstart', (event) => {
+  if (event.target.id === 'chat-message') chatComposing = true;
+});
+content.addEventListener('compositionend', (event) => {
+  if (event.target.id !== 'chat-message') return;
+  chatDraft = event.target.value;
+  chatComposing = false;
+  render();
+});
+document.addEventListener('click', (event) => {
+  if (!settingsMenu.contains(event.target) || event.target.closest('a[data-page]')) settingsMenu.open = false;
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && settingsMenu.open) {
+    settingsMenu.open = false;
+    settingsMenu.querySelector('summary').focus();
+  }
+});
+window.addEventListener('hashchange', () => { settingsMenu.open = false; render(); });
 loadState();
 setInterval(() => { if (!document.hidden) loadState(); }, 4000);
+
+content.addEventListener('change', (event) => {
+  if (event.target.id !== 'routing-strategy' || chatSending) return;
+  chatStrategy = event.target.value;
+  saveRouting();
+});
+content.addEventListener('keydown', (event) => {
+  const card = event.target.closest('.agent-node');
+  if (!card || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  event.preventDefault();
+  moveAgent(card.dataset.agentId, event.key === 'ArrowLeft' ? -1 : 1);
+});
+content.addEventListener('dragstart', (event) => {
+  const card = event.target.closest('.agent-node');
+  if (!card || !event.dataTransfer || chatSending) { event.preventDefault(); return; }
+  draggedAgent = card.dataset.agentId;
+  event.dataTransfer.effectAllowed = 'move';
+  event.dataTransfer.setData('text/plain', draggedAgent);
+  card.classList.add('agent-dragging');
+});
+content.addEventListener('dragover', (event) => {
+  const strip = event.target.closest('.agent-strip');
+  if (!draggedAgent || !strip) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'move';
+  strip.querySelectorAll('.agent-drop-before, .agent-drop-after').forEach((card) => card.classList.remove('agent-drop-before', 'agent-drop-after'));
+  const target = event.target.closest('.agent-node');
+  if (target && target.dataset.agentId !== draggedAgent) {
+    const bounds = target.getBoundingClientRect();
+    target.classList.add(event.clientX > bounds.left + bounds.width / 2 ? 'agent-drop-after' : 'agent-drop-before');
+  }
+});
+content.addEventListener('drop', (event) => {
+  if (!draggedAgent || !event.target.closest('.agent-strip')) return;
+  event.preventDefault();
+  const id = draggedAgent;
+  draggedAgent = null;
+  const target = event.target.closest('.agent-node');
+  if (target?.dataset.agentId === id) { render(); return; }
+  const order = orchestrationOrder.filter((item) => item !== id);
+  const targetIndex = target ? order.indexOf(target.dataset.agentId) : -1;
+  const bounds = target?.getBoundingClientRect();
+  const after = bounds && event.clientX > bounds.left + bounds.width / 2;
+  order.splice(targetIndex < 0 ? order.length : targetIndex + Number(after), 0, id);
+  updateRouting(order);
+  render();
+});
+content.addEventListener('dragend', () => {
+  draggedAgent = null;
+  render();
+});

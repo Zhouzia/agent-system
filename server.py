@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+import orchestration
 from ai_discovery import scan
 from scheduler import Scheduler, Store
 
@@ -104,6 +105,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/state':
                     self.respond_json(200, store.state())
                     return
+                if match := re.fullmatch(f'/api/orchestrations/({ID})', path):
+                    self.respond_json(200, orchestration.detail(store, match[1]))
+                    return
                 if match := re.fullmatch(f'/api/groups/({ID})', path):
                     self.respond_json(200, store.group(match[1]))
                     return
@@ -112,6 +116,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
             else:
                 data = self.payload()
+                if path == '/api/orchestrations':
+                    self.respond_json(201, orchestration.create(store, data))
+                    return
                 if path == '/api/discovery/scan':
                     self.respond_json(200, scan(store))
                     return

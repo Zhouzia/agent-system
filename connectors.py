@@ -25,7 +25,7 @@ QUOTA_TIMEOUT = 20
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 CLI_NAMES = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity"}
 NETWORK_KINDS = {"chat", "webhook"}
-CONNECTOR_KINDS = {"mock", "manual", "deepseek", "kimi_mailbox", *CLI_NAMES, *NETWORK_KINDS}
+CONNECTOR_KINDS = {"mock", "manual", "deepseek", "kimi_mailbox", "kimi_local", *CLI_NAMES, *NETWORK_KINDS}
 DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
 DEEPSEEK_BALANCE_ENDPOINT = "https://api.deepseek.com/user/balance"
@@ -75,6 +75,9 @@ def validate_connector(agent: dict):
         raise ValueError("DeepSeek 连接方式使用官方执行和余额接口，请清空自定义地址")
     if kind == "kimi_mailbox":
         mailbox_path(endpoint)
+    elif kind == "kimi_local":
+        if endpoint or quota_url:
+            raise ValueError("Kimi 本机 JSON-RPC 自动发现控制端口，请清空自定义接口地址")
     elif kind in NETWORK_KINDS or endpoint:
         _validate_url(endpoint, "执行接口")
     if quota_url:
@@ -125,6 +128,16 @@ def execute(agent: dict, job: dict) -> str | dict:
         return f"【模拟执行 · {agent['name']}】\n任务：{job['title']}\n调度、执行与结果回收流程演示成功。"
     if kind == "manual":
         raise ConnectorError("该 Agent 需要人工执行并回填结果")
+    if kind == "kimi_local":
+        from kimi_daimon import ProbeError
+        from kimi_native import execute_task
+
+        try:
+            return execute_task(job)
+        except ProbeError as error:
+            raise ConnectorError(str(error)) from None
+        except MailboxError as error:
+            raise ConnectorError(str(error), uncertain=error.uncertain) from None
     if kind == "kimi_mailbox":
         try:
             response = dispatch(mailbox_path(agent.get('endpoint')), job)

@@ -7,16 +7,18 @@ import threading
 import time
 import uuid
 
+import orchestration
 from connectors import (
     DEEPSEEK_DEFAULT_MODEL, DEEPSEEK_ENDPOINT, ConnectorError, RateLimited,
     execute, fetch_deepseek_balance, fetch_quota, test_deepseek, validate_connector,
 )
 from credentials import CredentialError, normalize_api_key, protect_api_key, read_api_key
 from shared_mailbox import mailbox_path, worker_online
+from kimi_native import NativeRuntime, connection_state
 
 
 TASK_TYPES = ('code', 'review', 'research', 'writing', 'data', 'design', 'general')
-KINDS = ('mock', 'codex', 'claude', 'agy', 'deepseek', 'chat', 'webhook', 'manual', 'kimi_mailbox')
+KINDS = ('mock', 'codex', 'claude', 'agy', 'deepseek', 'chat', 'webhook', 'manual', 'kimi_mailbox', 'kimi_local')
 TYPE_HINTS = {
     'review': ('review', 'audit', '审查', '审计', '代码评审'),
     'code': ('code', 'implement', 'bug', '代码', '编程', '实现', '修复'),
@@ -31,6 +33,7 @@ SUGGESTED_TYPES = {
     'agy': ['code', 'review', 'research'],
     'deepseek': ['code', 'review', 'writing', 'data', 'general'],
     'kimi_mailbox': ['research', 'writing', 'data', 'design', 'general'],
+    'kimi_local': ['research', 'writing', 'data', 'design', 'general'],
 }
 LOCAL_ACCOUNTS = {'codex', 'claude', 'agy'}
 QUOTA_REFRESH = 300
@@ -191,6 +194,7 @@ class Store:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript(SCHEMA)
             db.execute(USAGE_SCHEMA)
+            db.executescript(orchestration.SCHEMA)
 
     @contextmanager
     def connect(self, write=False):
@@ -340,6 +344,12 @@ class Store:
             return {'id': agent_id} | agent | self.deepseek_state(db, stored, now)
 
     def submit(self, data):
+        with self.connect(write=True) as db:
+            group_id = self.insert_group(db, data)
+        return self.group(group_id)
+
+    @staticmethod
+    def insert_group(db, data):
         now = time.time()
         tasks = data.get('tasks')
         if not isinstance(tasks, list) or not 1 <= len(tasks) <= 30:
@@ -347,26 +357,25 @@ class Store:
         title = field(data, 'title', 200) or '任务组'
         parent = field(data, 'parent_group_id', 64) or None
         group_id = new_id()
-        with self.connect(write=True) as db:
-            if parent and not db.execute('SELECT 1 FROM groups WHERE id=?', (parent,)).fetchone():
-                raise KeyError('找不到上游任务组')
-            db.execute('INSERT INTO groups VALUES (?,?,?,?)', (group_id, title, parent, now))
-            for index, task in enumerate(tasks):
-                if not isinstance(task, dict):
-                    raise ValueError('任务必须为对象')
-                prompt = field(task, 'prompt', 100000, required=True)
-                task_title = field(task, 'title', 200) or f'任务 {index + 1}'
-                task_type = field(task, 'type', 20, 'auto')
-                if task_type == 'auto':
-                    task_type = auto_type(task_title, prompt)
-                if task_type not in TASK_TYPES:
-                    raise ValueError('未知的任务类型')
-                requested = field(task, 'agent_id', 64) or None
-                if requested and not db.execute('SELECT 1 FROM agents WHERE id=?', (requested,)).fetchone():
-                    raise KeyError('找不到指定的 Agent')
-                db.execute('''INSERT INTO jobs (id,group_id,title,prompt,type,requested_agent_id,status,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,'queued',?,?)''', (new_id(), group_id, task_title, prompt, task_type, requested, now, now))
-        return self.group(group_id)
+        if parent and not db.execute('SELECT 1 FROM groups WHERE id=?', (parent,)).fetchone():
+            raise KeyError('找不到上游任务组')
+        db.execute('INSERT INTO groups VALUES (?,?,?,?)', (group_id, title, parent, now))
+        for index, task in enumerate(tasks):
+            if not isinstance(task, dict):
+                raise ValueError('任务必须为对象')
+            prompt = field(task, 'prompt', 100000, required=True)
+            task_title = field(task, 'title', 200) or f'任务 {index + 1}'
+            task_type = field(task, 'type', 20, 'auto')
+            if task_type == 'auto':
+                task_type = auto_type(task_title, prompt)
+            if task_type not in TASK_TYPES:
+                raise ValueError('未知的任务类型')
+            requested = field(task, 'agent_id', 64) or None
+            if requested and not db.execute('SELECT 1 FROM agents WHERE id=?', (requested,)).fetchone():
+                raise KeyError('找不到指定的 Agent')
+            db.execute('''INSERT INTO jobs (id,group_id,title,prompt,type,requested_agent_id,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,'queued',?,?)''', (new_id(), group_id, task_title, prompt, task_type, requested, now, now))
+        return group_id
 
     @staticmethod
     def job_payload(row, agent_names):
@@ -397,6 +406,11 @@ class Store:
             for row in db.execute('SELECT * FROM agents ORDER BY rowid'):
                 agent = self.agent(row)
                 agent.update(self.deepseek_state(db, agent, now))
+                if agent['kind'] == 'kimi_local':
+                    agent['connection'] = connection_state()
+                    runtime = getattr(self, 'kimi_runtime', None)
+                    if not agent['connection']['online'] and runtime and runtime.error:
+                        agent['connection']['error'] = runtime.error
                 windows = [self.window_state(window, now, agent['quota_updated_at']) for window in db.execute('''
                     SELECT * FROM windows WHERE agent_id=? ORDER BY source DESC, rowid''', (agent['id'],))]
                 agent.pop('config')
@@ -407,11 +421,13 @@ class Store:
                     substr(prompt,1,400) AS prompt, substr(result,1,400) AS result
                 FROM jobs ORDER BY created_at DESC,rowid DESC LIMIT 200''')]
             counts = {row['status']: row['count'] for row in db.execute('SELECT status,COUNT(*) AS count FROM jobs GROUP BY status')}
-        return {'agents': agents, 'jobs': jobs, 'types': list(TASK_TYPES), 'counts': counts}
+            runs = orchestration.list_runs(db)
+        return {'agents': agents, 'jobs': jobs, 'types': list(TASK_TYPES), 'counts': counts, 'orchestrations': runs}
 
     def claim(self):
-        now = time.time()
         with self.connect(write=True) as db:
+            orchestration.advance(self, db)
+            now = time.time()
             self.reset_manual_windows(db, now)
             busy = {row['agent_id'] for row in db.execute("SELECT agent_id FROM jobs WHERE status IN ('running','manual')")}
             agents = [self.agent(row) for row in db.execute('SELECT * FROM agents ORDER BY rowid')]
@@ -420,8 +436,9 @@ class Store:
             agent_windows = {agent['id']: [self.window_state(row, now, agent['quota_updated_at']) for row in db.execute(
                 'SELECT * FROM windows WHERE agent_id=?', (agent['id'],))] for agent in agents}
             jobs = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,rowid").fetchall()
+            policies = orchestration.policies(db)
             for job in jobs:
-                agent, reason = self.route(job, agents, agent_windows, busy, now)
+                agent, reason = self.route(job, agents, agent_windows, busy, now, policies.get(job['group_id']))
                 if agent is None:
                     if job['error'] != reason:
                         db.execute('UPDATE jobs SET error=?,updated_at=? WHERE id=?', (reason, now, job['id']))
@@ -441,20 +458,25 @@ class Store:
         return None
 
     @staticmethod
-    def route(job, agents, agent_windows, busy, now):
+    def route(job, agents, agent_windows, busy, now, policy=None):
         requested = job['requested_agent_id']
         candidates = []
         reasons = set()
         for agent in agents:
             if not agent['enabled'] or (requested and requested != agent['id']):
                 continue
+            if policy and agent['id'] not in policy['executors']:
+                continue
             capabilities = agent['capabilities']
             exact = job['type'] in capabilities
-            if not requested and not exact and 'general' not in capabilities:
+            if not policy and not requested and not exact and 'general' not in capabilities:
                 continue
             windows = agent_windows[agent['id']]
             if agent['kind'] == 'kimi_mailbox' and not worker_online(mailbox_path(agent.get('endpoint'))):
                 reasons.add('offline')
+                continue
+            if agent['kind'] == 'kimi_local' and not connection_state()['online']:
+                reasons.add('native_offline')
                 continue
             if agent['kind'] == 'deepseek':
                 balance = agent.get('balance')
@@ -477,9 +499,16 @@ class Store:
                 continue
             headroom = min((window['available'] / window['capacity'] for window in windows), default=1)
             # The mock connector should never win against a real eligible account.
-            candidates.append(((agent['kind'] != 'mock', exact, agent['kind'] != 'manual', headroom), agent))
+            score = (agent['kind'] != 'mock', exact, agent['kind'] != 'manual', headroom)
+            if policy:
+                priority = -policy['executors'].index(agent['id'])
+                fit = 2 if exact else int('general' in capabilities)
+                score = (fit, priority) if policy['strategy'] == 'fit' else (priority,)
+            candidates.append((score, agent))
         if candidates:
             return max(candidates, key=lambda entry: entry[0])[1], None
+        if reasons == {'native_offline'}:
+            return None, connection_state()['error']
         if reasons == {'offline'}:
             return None, '等待 Kimi Work 共享文件夹执行端上线'
         if reasons:
@@ -534,6 +563,8 @@ class Store:
                 self.close_attempt(db, job, 'succeeded', now)
                 status = 'succeeded'
             elif action == 'retry' and status in ('failed', 'uncertain', 'cancelled'):
+                if orchestration.stage_closed(db, job['group_id']):
+                    raise ValueError('该编排阶段已结束，请开启新的编排任务')
                 status = 'queued'
             elif action == 'cancel' and status in ('queued', 'manual'):
                 if status == 'manual':
@@ -608,12 +639,26 @@ class Scheduler:
         self.stopped = threading.Event()
         self.refresh_lock = threading.Lock()
         self.refreshing = set()
+        self.kimi_runtime = NativeRuntime()
+        self.store.kimi_runtime = self.kimi_runtime
 
     def start(self):
         self.store.recover()
         for index in range(3):
             threading.Thread(target=self.worker, name=f'agent-worker-{index + 1}', daemon=True).start()
         threading.Thread(target=self.refresh_loop, name='quota-refresh', daemon=True).start()
+        threading.Thread(target=self.kimi_runtime_loop, name='kimi-native-runtime', daemon=True).start()
+
+    def kimi_runtime_loop(self):
+        while not self.stopped.is_set():
+            try:
+                with self.store.connect() as db:
+                    agents = [self.store.agent(row) for row in db.execute('SELECT * FROM agents')]
+                if any(agent['enabled'] and agent['kind'] == 'kimi_local' for agent in agents):
+                    self.kimi_runtime.ensure_started()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                print(f'Kimi 运行时检查失败：{type(error).__name__}', flush=True)
+            self.stopped.wait(5)
 
     def worker(self):
         while not self.stopped.is_set():
@@ -666,6 +711,9 @@ class Scheduler:
 
     def refresh(self, agent_id, check_model=False):
         agent = self.store.get_agent(agent_id)
+        if agent['kind'] == 'kimi_local':
+            ready = self.kimi_runtime.ensure_started()
+            return {'id': agent_id, 'ok': ready, 'connection': connection_state(), 'error': self.kimi_runtime.error}
         if not needs_refresh(agent):
             return {'id': agent_id, 'ok': False, 'error': '此连接方式使用手动额度，请在 Agent 设置中更新'}
         with self.refresh_lock:

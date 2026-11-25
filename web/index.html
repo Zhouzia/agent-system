@@ -12,19 +12,26 @@
 <body>
   <div class="shell">
     <aside class="sidebar" aria-label="主导航">
-      <a href="#overview" class="brand"><span class="brand-mark" aria-hidden="true">⌘</span><span>Agent 调度台</span></a>
-      <div class="workspace-label">工作区</div>
-      <nav>
-        <a href="#overview" data-page="overview"><span class="nav-icon" aria-hidden="true">▦</span>额度总览</a>
-        <a href="#agents" data-page="agents"><span class="nav-icon" aria-hidden="true">◎</span>Agent 账户</a>
-        <a href="#discovery" data-page="discovery"><span class="nav-icon" aria-hidden="true">⌕</span>本机 AI 发现</a>
-        <a href="#tasks" data-page="tasks"><span class="nav-icon" aria-hidden="true">≡</span>任务队列</a>
-      </nav>
+      <a href="#chat" class="brand"><span class="brand-mark" aria-hidden="true">⌘</span><span>Agent 调度台</span></a>
+      <button type="button" class="sidebar-new-chat" data-action="new-chat"><span aria-hidden="true">＋</span> 新对话</button>
+      <h2 class="workspace-label">历史任务</h2>
+      <div id="sidebar-history" class="sidebar-history" aria-label="历史任务列表"></div>
       <div class="sidebar-foot"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">连接调度服务</span></div>
     </aside>
     <main id="main" tabindex="-1">
       <div id="content" class="content"><div class="initial">正在读取调度数据…</div></div>
     </main>
+    <aside class="utility-rail" aria-label="功能栏">
+      <details id="settings-menu" class="settings-menu">
+        <summary><span aria-hidden="true">⚙</span>设置</summary>
+        <nav aria-label="设置功能">
+          <a href="#overview" data-page="overview"><span aria-hidden="true">▦</span>额度总览</a>
+          <a href="#agents" data-page="agents"><span aria-hidden="true">◎</span>Agent 账户</a>
+          <a href="#discovery" data-page="discovery"><span aria-hidden="true">⌕</span>本机 AI 发现</a>
+          <a href="#tasks" data-page="tasks"><span aria-hidden="true">≡</span>任务队列</a>
+        </nav>
+      </details>
+    </aside>
   </div>
   <dialog id="panel" aria-labelledby="panel-title"><div id="panel-content"></div></dialog>
   <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>

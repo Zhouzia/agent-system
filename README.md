@@ -1,6 +1,6 @@
 # agent-system
 
-用 Codex 拆分任务、分派给不同厂商的 Agent、读取结果并决定是否继续一轮。浏览器看板用于管理账户、额度窗口、任务类型和队列。服务在本机运行，使用 Python 3.10+ 和 SQLite。
+选择主模型拆分任务、分派给不同厂商的 Agent，再由同一个主模型汇总结果。也可以在 Codex 对话里直接调度。浏览器看板用于管理账户、额度窗口、任务类型和队列。服务在本机运行，使用 Python 3.10+ 和 SQLite。
 
 ## 启动
 
@@ -20,6 +20,7 @@ python .\agent_hub.py serve
 | Codex CLI | 使用本机 `codex` 的 ChatGPT 登录 | 官方 App Server 同步默认 Codex 账户窗口，可叠加手动窗口 |
 | Claude Code CLI | 使用本机 `claude` 登录 | 手动录入，或配置自己的额度接口 |
 | Antigravity CLI | 使用本机 `agy` 登录 | 手动录入，或配置自己的额度接口 |
+| Kimi Work 本机 JSON-RPC | 自动启动已安装的 Kimi 原生后台运行时，通过回环 WebSocket 发送 JSON-RPC 任务并回读消息 | 回收本轮日志中的 token 用量，会员剩余额度按手动窗口管理 |
 | DeepSeek API | 直接填写 DeepSeek 开放平台 API Key，可只读测试连接 | 自动查询 API 余额并显示币种，余额可用时参与派发 |
 | Chat Completions API | 调用指定模型的完整 `/chat/completions` URL | 手动录入，或配置自己的额度接口 |
 | Webhook | 调用可处理任务并同步返回结果的 HTTP 接口 | 手动录入，或配置自己的额度接口 |
@@ -41,6 +42,17 @@ python .\agent_hub.py serve
 - 手动次数窗口每次派发预留 1 次，手动百分比窗口每次预留 1 个百分点。百分比扣减是本地估算，可按厂商页面修正。填写固定周期可让本地窗口按该周期恢复；只填下次重置时间时，到期后需要更新余额。日历月的下次重置时间按厂商页面填写。
 - Agent 可以自动建议擅长的任务类型，也可以手动设置。任务可明确指定类型或根据标题和正文归类。调度优先选择匹配类型的可执行账户，再看各窗口中最低的剩余比例；通用 Agent 可以接其他类型。明确指定 Agent 时仍检查额度。
 - 厂商明确限流时，系统释放本地预留并尝试其他符合条件的账户。执行期间断线或服务退出可能留下 **待确认** 任务，可在找回结果后回填，或确认可重新执行后手动重试。
+
+## 自选主模型和执行账户
+
+打开调度台即进入 **聊天** 首页，直接输入消息并发送。历史任务显示在左侧菜单栏。右侧功能栏底部的 **设置** 菜单集中提供额度总览、Agent 账户、本机 AI 发现和任务队列入口。聊天区顶部固定显示 Agent 图标，拖动图标即可改变调用顺序。第一位为主 Agent，负责思考、拆分、调度和汇总，其余账户负责执行。顶部可选择按顺序消耗额度或任务适配优先，点击加号可添加已有账户。配置保存在当前浏览器，调整会用于下一条消息。当前轮次按发送时的配置执行。
+
+也可使用左右方向键或图标上的箭头调整顺序。主 Agent 须支持自动执行。消息区自动刷新阶段和最终答复，可通过 **查看子任务** 检查阻塞与完整结果。每轮完成后可继续追问，下一轮携带上一轮目标和最终答复的摘录，并使用顶部当前的 Agent 分工。历史任务可点击打开，编排详情也可选择 **在聊天中打开**。聊天历史保存在本机数据库。
+
+- **额度使用顺序优先** 按你配置的账户次序选择当前可用的执行账户。
+- **任务适配优先** 先选声明支持该任务类型的账户，再选通用账户，最后考虑其余已选账户。同一匹配级别按配置顺序选择。
+
+主模型先生成至多六个独立子任务，执行账户按额度和可用状态接单。执行结束后，原主模型收到结果和失败信息并给出最终答复。待确认的任务需要到任务队列核实和回填或重试。编排详情列出各阶段、执行账户和结果，也显示连接器提供的 token 用量。单项结果超过 8000 字符时，汇总输入使用前 8000 字符，全文可在任务详情查看。拆分和汇总分别使用主模型的额度。
 
 ## 在 Codex 里调度
 
@@ -90,7 +102,20 @@ python .\agent_hub.py refresh <AgentID>
 
 服务仅监听本机回环地址。接入的执行接口会收到对应任务的标题和正文。 [Codex 账户额度接口](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt) · [Claude Code 非交互模式](https://code.claude.com/docs/en/headless) · [Antigravity CLI 非交互模式](https://antigravity.google/docs/cli/headless/)
 
-## Kimi Work 本机接入验证
+## Kimi Work 原生网络接入
+
+账户的执行接口选择 **Kimi Work 本机 JSON-RPC**。调度服务自动发现原生控制端口，并在需要时使用 Kimi 安装包自带的后台运行时启动 `start --control`。任务通过 `conversations.create` 和 `conversations.send` 派发，完成状态及正文通过 `conversations.getBusy`、`conversations.getMessages` 回收。控制令牌从本机运行状态读取，使用 Bearer 认证访问回环地址。任务执行使用现有 Kimi Work 登录。
+
+此连接需要安装 Kimi Work，以及 Python 可选依赖 `psutil` 和 `websocket-client`。默认从 Kimi 的数据目录定位 `daimon-bundle`，从运行进程或 Windows 安装记录定位 `Kimi.exe`。目录无法自动识别时，在启动调度服务的环境中设置 `KIMI_DESKTOP_EXECUTABLE`（Kimi.exe 绝对路径）及 `KIMI_DAIMON_BUNDLE`（daimon-bundle 绝对路径）。
+
+```powershell
+python -m pip install psutil websocket-client
+python .\agent_hub.py serve
+```
+
+账户卡片显示本机连接状态，并可点击 **检测连接** 重新检查。任务详情的用量包含 `result_transport`、`conversation_key`、`turn_id` 和本轮 token 明细。会员剩余额度与 token 日志分别记录，手动百分比窗口仍按调度预留规则扣减。
+
+## Kimi Work 共享文件夹接入
 
 调度服务和 Kimi 执行端通过 `.agent-hub/kimi-mailbox` 交换 JSON 文件。启动并登录 Kimi Work 后，在另一个终端运行下面的命令。执行端使用本机已安装的 `psutil` 和 `websocket-client` 检查桌面进程及其回环控制端口。
 
@@ -113,7 +138,7 @@ python .\agent_hub.py kimi-usage 'D:\path\to\conversation'
 python .\agent_hub.py kimi-probe ws://127.0.0.1:实际端口/control
 ```
 
-已在本机活动的 Kimi Work 实例验证 `runtime.status`、`conversations.create`、`conversations.send` 和 `conversations.getMessages`。桌面运行时通过回环 WebSocket 受理了独立会话中的测试任务，并可回读用户消息。该次模型请求在网络连接重试后失败，没有生成助手答复或 `usage.record`。`kimi-usage` 仍可读取成功历史会话中的用量记录。正式调度接入还需要验证一次成功任务的答复与用量回收。`10086` 对应浏览器扩展的 WebBridge。
+已通过本机原生运行时验证任务发送、助手回复与 token 用量回收。`10086` 对应浏览器扩展的 WebBridge。调度连接使用原生运行时发布的回环控制端口。
 
 ## 本机 AI 发现
 

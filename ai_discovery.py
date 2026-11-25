@@ -34,7 +34,7 @@ PRODUCTS = {
     'jan': ('Jan', ('jan',), ('jan',), ('jan',)),
     'gpt4all': ('GPT4All', ('gpt4all',), ('gpt4all',), ('gpt4all',)),
 }
-ACCOUNT_PRODUCTS = {'codex': 'codex', 'kimi_mailbox': 'kimi', 'claude': 'claude-code', 'agy': 'agy'}
+ACCOUNT_PRODUCTS = {'codex': 'codex', 'kimi_mailbox': 'kimi', 'kimi_local': 'kimi', 'claude': 'claude-code', 'agy': 'agy'}
 
 
 def installed_names():
