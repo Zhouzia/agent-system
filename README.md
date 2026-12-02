@@ -2,16 +2,44 @@
 
 选择主模型拆分任务、分派给不同厂商的 Agent，再由同一个主模型汇总结果。也可以在 Codex 对话里直接调度。浏览器看板用于管理账户、额度窗口、任务类型和队列。服务在本机运行，使用 Python 3.10+ 和 SQLite。
 
-## 启动
+## 安装和启动
 
-在 PowerShell 中运行以下命令，保留服务终端窗口。
+以下步骤面向 Windows PowerShell。先安装 **Python 3.10 或更高版本** 和 **Git**，并确保终端能运行 `python --version` 和 `git --version`。调度台和演示任务使用 Python 标准库即可运行。使用 Kimi Work 时，还需安装并登录 Kimi Work，再安装下面列出的两个 Python 依赖。
 
 ```powershell
+git clone https://github.com/Zhouzia/agent-system.git
 Set-Location .\agent-system
+
+# 使用 Kimi Work 本机连接时安装
+python -m pip install psutil websocket-client
+
 python .\agent_hub.py serve
 ```
 
-打开 [本机看板](http://127.0.0.1:8765/)。点 **添加 Agent** 接入账户。也可以添加 **模拟 Agent** 跑通一次任务；模拟任务只返回流程验证结果。默认数据库位于 `.agent-hub/state.sqlite3`，包括配置、额度、任务正文和结果。`serve --port 8766` 可更换看板端口，`serve --db 路径` 可使用另一套数据。
+保留服务终端，打开 [本机调度台](http://127.0.0.1:8765/)。默认数据库 `.agent-hub/state.sqlite3` 保存账户配置、额度、任务正文和结果。端口被占用时可运行 `python .\agent_hub.py serve --port 8766`，并打开 [8766 端口的调度台](http://127.0.0.1:8766/)。使用 `--db <路径>` 可指定独立数据库。
+
+已有安装可在原项目目录完成更新。等执行中的任务结束后，在服务终端按 `Ctrl+C`，拉取新版本再启动。原目录中的 `.agent-hub` 包含现有账户和历史，更新时请保留。
+
+```powershell
+git pull --ff-only
+python .\agent_hub.py serve
+```
+
+## 第一次使用
+
+### 用演示账号验证调度
+
+1. 打开右下角 **设置 → Agent 账户**。首次启动的空白账户页可点击 **添加演示 Agent**。
+2. 打开 **设置 → 任务队列 → 新建任务**，填写一项子任务的标题和任务说明，在 **执行账户** 中选中 **演示 Agent**，点击 **提交调度**。
+3. 等任务变为 **已完成**，点击任务标题查看模拟结果。此流程可验证本机派单与回收。聊天编排需要一名可自动执行的主 Agent 和至少一名独立执行 Agent。
+
+### 配置真实账户并发起聊天
+
+1. 打开 **设置 → Agent 账户 → 添加 Agent**，填写名称和厂商，然后选择执行接口。
+   - Kimi 选 **Kimi Work 本机 JSON-RPC**。点 **添加额度窗口**，填写总额度和剩余额度。首次验证可设为 **任务次数**，总额度和剩余额度各填 3，作为本地调度预算。保存后点 **检测连接**。
+   - DeepSeek 选 **DeepSeek API**，填入自己的 API Key，点 **测试连接** 后保存。
+2. 点击左上角 **新对话**，通过聊天顶部的 **＋** 加入已有账户，然后拖动卡片调整顺序。第一位负责拆分和汇总，后续账户可接子任务。例如，可用 DeepSeek 作主 Agent、Kimi Work 作执行账户，确认 DeepSeek 余额和 Kimi 的连接及手动额度均可用。
+3. 输入目标并点击 **发送**，例如「分别检查配置、数据库和回滚准备，汇总为简短的上线前清单」。聊天区会显示运行阶段和最终答复。通过 **查看子任务** 可看派单、执行结果与用量。上一轮完成后可以继续追问，也可从左侧历史重新打开任务。
 
 ## 账户接入
 
